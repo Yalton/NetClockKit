@@ -69,6 +69,11 @@ public partial class NetworkClock : Node
 
     public override void _Ready() => Instance = this;
 
+    public override void _ExitTree()
+    {
+        if (Instance == this) Instance = null!;
+    }
+
     // Godot 4.6 auto-attaches an OfflineMultiplayerPeer to every SceneTree so
     // RPC-decorated methods don't error out in single-player/no-network runs
     // (it reports HasMultiplayerPeer() == true and IsServer() == true). That

@@ -67,11 +67,34 @@ implementation, not assumed — see Porting caveats.
 
 `NetworkTimeMath` is pure static math over `long` microseconds and is
 testable off the engine; `NetworkClock` is the `Node` that owns sync. The
-clock is inert without a *real* multiplayer peer — `IsSynchronized` returns
-false and `ServerTimeUsec` falls back to local time. `TickRate` is a
-`const` (60): a project needing a different rate must pass one explicitly
-to `TickAt`, or fork the constant. The named timers `RoundTimer`/
-`MatchTimer` are conveniences, not a fixed vocabulary.
+clock is *mostly* inert without a *real* multiplayer peer — `IsSynchronized`
+returns false and `ServerTimeUsec` falls back to local time — but two
+scheduling paths are not simply inert offline; see the two bullets below.
+`TickRate` is a `const` (60): a project needing a different rate must pass
+one explicitly to `TickAt`, or fork the constant. The named timers
+`RoundTimer`/`MatchTimer` are conveniences, not a fixed vocabulary.
+
+**Offline scheduling/timer behaviour is worse than a no-op — read before porting to single-player.**
+`_Process` early-returns on `!HasRealPeer()`, and that gate sits above both
+`RunScheduledActions()` and `CheckTimers()`. This is left as-is by design
+(whether the scheduler should run on local time without a peer is a call
+for a consumer to make, not this module) but it has two consequences a
+porter needs to know about:
+- `ScheduleAfter`/`ScheduleAtServerTime` accept work unconditionally and
+  append it to an internal list that is **never drained offline** — an
+  unbounded list, not merely a no-op. Scheduling repeatedly in a
+  single-player session leaks memory for the life of the scene.
+- `StartTimer` (and therefore `StartRoundTimer`/`StartMatchTimer`) guards
+  on `!Multiplayer.IsServer()`, which reads `true` offline (see the
+  `OfflineMultiplayerPeer` note below), so it proceeds and calls
+  `Rpc(nameof(ApplyTimer), ...)`. Because `ApplyTimer` is `CallLocal = true`,
+  that invocation runs locally even with no real peer, `_timers[name]` is
+  set, and the `TimerStarted` event **does fire** offline. But
+  `CheckTimers()` — the only place that raises `TimerExpired` and removes
+  the entry — never runs offline, because it sits below the same
+  `!HasRealPeer()` gate. A single-player consumer that starts a timer gets
+  the start signal and then waits forever; the timer never expires and the
+  entry never leaves `_timers`.
 
 **Godot 4.6 auto-attaches an `OfflineMultiplayerPeer`.** Every `SceneTree`
 now starts with a non-null `Multiplayer.MultiplayerPeer` (an
