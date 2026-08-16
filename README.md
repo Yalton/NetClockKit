@@ -12,6 +12,24 @@ helpers built on top of it. Dependency-free — only `using Godot`, and every
 | `NetworkClock.cs` | `ClockSample`, `NetworkTimeMath` (pure static math), `NetworkDeadline`, and `NetworkClock : Node` (the autoload that owns synchronization, ticks, and named timers). |
 | `Log.cs` | Minimal `GD.PushWarning` shim, tagged `[NetClockKit]`. One call site — the refused-schedule warning described under **Porting caveats**. |
 
+## Install
+
+The repository is private, so whoever installs it needs access to
+`repo.billbert.co`.
+
+As a submodule, if you want `git pull` to bring updates:
+
+```bash
+git submodule add git@repo.billbert.co:yalt/NetClockKit.git addons/NetClockKit
+```
+
+Or copy the folder into `res://addons/NetClockKit/`. There is no build step and no
+dependencies, so a plain copy works exactly as well and is easier to edit in
+place — which the porting caveats below assume you may want to.
+
+If you already committed the folder inline, `git rm -r --cached addons/NetClockKit`
+first; `git submodule add` refuses a path that is already in the index.
+
 ## Setup
 
 1. Copy/clone this folder to `res://addons/NetClockKit/`.
