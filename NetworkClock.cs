@@ -44,10 +44,26 @@ public partial class NetworkClock : Node
     public const string MatchTimer = "match";
     public static NetworkClock Instance { get; private set; } = null!;
 
-    public event Action<ClockSample>? SampleReceived;
-    public event Action<int, long>? ProbeSent;
-    public event Action<string, NetworkDeadline>? TimerStarted;
-    public event Action<string>? TimerExpired;
+    // Outward communication is by Godot [Signal], so GDScript and the editor's
+    // connect panel can reach it. Godot's source generator emits a C# event of
+    // the same name for each one, so C# consumers still write `clock.ProbeSent
+    // += handler` with the same signature.
+    //
+    // Signals cannot marshal a C# record struct, so the two that carried one are
+    // flattened here. The typed C# events below them survive under an `On`
+    // prefix (the unprefixed name now belongs to the generated signal event) so
+    // a C# consumer can still receive a ClockSample/NetworkDeadline rather than
+    // loose parameters. Both surfaces are emitted from one place each — see
+    // ReceiveClockSample and ApplyTimer.
+    [Signal] public delegate void SampleReceivedEventHandler(int sequence, double rttMs, double offsetMs, long serverTick);
+    [Signal] public delegate void ProbeSentEventHandler(int sequence, long sentUsec);
+    [Signal] public delegate void TimerStartedEventHandler(string name, long serverDeadlineUsec);
+    [Signal] public delegate void TimerExpiredEventHandler(string name);
+
+    /// <summary>Typed C# counterpart of the <see cref="SignalName.SampleReceived"/> signal.</summary>
+    public event Action<ClockSample>? OnSampleReceived;
+    /// <summary>Typed C# counterpart of the <see cref="SignalName.TimerStarted"/> signal.</summary>
+    public event Action<string, NetworkDeadline>? OnTimerStarted;
 
     public bool IsSynchronized => HasRealPeer() &&
         (Multiplayer.IsServer() || _receivedSamples >= 3);
@@ -64,6 +80,9 @@ public partial class NetworkClock : Node
     private double _smoothedOffsetUsec;
     private int _sequence;
     private int _receivedSamples;
+    // Distinguishes "never networked" (genuine single-player) from "was
+    // networked and lost the peer" (a real disconnect). See _Process.
+    private bool _hasEverHadPeer;
 
     private sealed record ScheduledAction(long AtUsec, Action Callback);
 
@@ -86,16 +105,32 @@ public partial class NetworkClock : Node
 
     public override void _Process(double delta)
     {
-        if (!HasRealPeer()) return;
-        if (!Multiplayer.IsServer())
+        if (HasRealPeer())
         {
-            _probeAccumulator += delta;
-            if (_probeAccumulator >= 0.5)
+            _hasEverHadPeer = true;
+            if (!Multiplayer.IsServer())
             {
-                _probeAccumulator = 0;
-                SendProbe();
+                _probeAccumulator += delta;
+                if (_probeAccumulator >= 0.5)
+                {
+                    _probeAccumulator = 0;
+                    SendProbe();
+                }
             }
         }
+        else if (_hasEverHadPeer)
+        {
+            // A peer existed and is gone: a real disconnect. Stay inert. Firing
+            // timers and callbacks now would run them against a smoothed offset
+            // nobody else shares, which is worse than not firing them at all.
+            return;
+        }
+
+        // With no peer and none ever seen, this is genuine single-player: the
+        // offset is zero, so ServerTimeUsec is the local monotonic clock and
+        // draining on it is correct. Without this, a single-player consumer got
+        // TimerStarted and then waited forever for TimerExpired, and _scheduled
+        // grew without bound.
         RunScheduledActions();
         CheckTimers();
     }
@@ -105,6 +140,16 @@ public partial class NetworkClock : Node
 
     public void ScheduleAtServerTime(long serverTimeUsec, Action callback)
     {
+        // Refuse rather than accumulate. _Process stays inert after a peer is
+        // lost, so anything queued now would never drain — an unbounded list,
+        // not a delayed callback. Single-player (no peer ever) still schedules
+        // normally and drains on the local clock.
+        if (_hasEverHadPeer && !HasRealPeer())
+        {
+            Log.Warn("ScheduleAtServerTime ignored: the multiplayer peer is gone, " +
+                     "so the scheduler is inert and this callback would never run.");
+            return;
+        }
         _scheduled.Add(new ScheduledAction(serverTimeUsec, callback));
         _scheduled.Sort((a, b) => a.AtUsec.CompareTo(b.AtUsec));
     }
@@ -134,7 +179,7 @@ public partial class NetworkClock : Node
         var sequence = ++_sequence;
         var sent = LocalUsec;
         _pending[sequence] = sent;
-        ProbeSent?.Invoke(sequence, sent);
+        EmitSignal(SignalName.ProbeSent, sequence, sent);
         RpcId(1, nameof(RequestClockSample), sequence, sent);
     }
 
@@ -160,7 +205,10 @@ public partial class NetworkClock : Node
             : Mathf.Lerp(_smoothedOffsetUsec, offsetUsec, 0.15);
         _receivedSamples++;
         LastRttMs = rttUsec / 1000.0;
-        SampleReceived?.Invoke(new ClockSample(sequence, LastRttMs, offsetUsec / 1000.0, serverTick));
+        // One place, both surfaces — keep these two lines together so the signal
+        // and the typed event cannot drift apart.
+        EmitSignal(SignalName.SampleReceived, sequence, LastRttMs, offsetUsec / 1000.0, (long)serverTick);
+        OnSampleReceived?.Invoke(new ClockSample(sequence, LastRttMs, offsetUsec / 1000.0, serverTick));
     }
 
     [Rpc(MultiplayerApi.RpcMode.Authority, CallLocal = true,
@@ -169,7 +217,9 @@ public partial class NetworkClock : Node
     {
         var timer = new NetworkDeadline(deadlineUsec);
         _timers[name] = timer;
-        TimerStarted?.Invoke(name, timer);
+        // One place, both surfaces — see the note on the declarations above.
+        EmitSignal(SignalName.TimerStarted, name, deadlineUsec);
+        OnTimerStarted?.Invoke(name, timer);
     }
 
     private void CheckTimers()
@@ -179,7 +229,7 @@ public partial class NetworkClock : Node
         {
             if (!deadline.Expired) continue;
             _timers.Remove(name);
-            TimerExpired?.Invoke(name);
+            EmitSignal(SignalName.TimerExpired, name);
         }
     }
 

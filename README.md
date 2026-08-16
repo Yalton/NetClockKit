@@ -10,12 +10,7 @@ helpers built on top of it. Dependency-free — only `using Godot`, and every
 | File | Role |
 |------|------|
 | `NetworkClock.cs` | `ClockSample`, `NetworkTimeMath` (pure static math), `NetworkDeadline`, and `NetworkClock : Node` (the autoload that owns synchronization, ticks, and named timers). |
-
-No `Log.cs` shim ships with this module. Nothing in `NetworkClock.cs` calls
-into any logging API — the Wave 1 contract asks every module to carry its
-own shim so that *if* it logs, it doesn't reach for a shared dependency, not
-that every module must log. Shipping a shim nothing calls would be dead
-code (RngKit, Task 2, made the same call).
+| `Log.cs` | Minimal `GD.PushWarning` shim, tagged `[NetClockKit]`. One call site — the refused-schedule warning described under **Porting caveats**. |
 
 ## Setup
 
@@ -56,6 +51,37 @@ NetworkClock.Instance.StartRoundTimer(90.0);
 double left = NetworkClock.Instance.RoundSecondsRemaining;
 ```
 
+### Signals
+
+Four, all reachable from GDScript and the editor's connect panel. Godot's
+source generator also emits a C# event of the same name for each, so
+`clock.ProbeSent += handler` works from C# without `Connect`.
+
+| Signal | Parameters |
+|--------|-----------|
+| `SampleReceived` | `int sequence, double rttMs, double offsetMs, long serverTick` |
+| `ProbeSent` | `int sequence, long sentUsec` |
+| `TimerStarted` | `string name, long serverDeadlineUsec` |
+| `TimerExpired` | `string name` |
+
+`SampleReceived` and `TimerStarted` are **flattened**: Godot signals cannot
+marshal a C# `record struct`, so `ClockSample` and `NetworkDeadline` are
+unpacked into their fields. `serverTick` is declared `long` rather than the
+`ulong` of `AuthoritativeTick`, since a signal parameter must be a Variant
+type — cast back if you need the unsigned value.
+
+Two typed C# events survive alongside them for consumers that want the
+struct back, under an `On` prefix because the unprefixed names now belong to
+the generated signal events:
+
+```csharp
+NetworkClock.Instance.OnSampleReceived += (ClockSample s) => { /* ... */ };
+NetworkClock.Instance.OnTimerStarted   += (string name, NetworkDeadline d) => { /* ... */ };
+```
+
+Each pair is emitted from a single place in the source (`ReceiveClockSample`
+and `ApplyTimer`) so the two surfaces cannot drift apart.
+
 `NetworkTimeMath.OffsetUsec` is standard NTP-style offset: it estimates the
 one-way network delay as half the observed round trip, then reports how far
 the server's timestamp for the request sits from the client's own midpoint
@@ -67,34 +93,40 @@ implementation, not assumed — see Porting caveats.
 
 `NetworkTimeMath` is pure static math over `long` microseconds and is
 testable off the engine; `NetworkClock` is the `Node` that owns sync. The
-clock is *mostly* inert without a *real* multiplayer peer — `IsSynchronized`
-returns false and `ServerTimeUsec` falls back to local time — but two
-scheduling paths are not simply inert offline; see the two bullets below.
-`TickRate` is a `const` (60): a project needing a different rate must pass
-one explicitly to `TickAt`, or fork the constant. The named timers
-`RoundTimer`/`MatchTimer` are conveniences, not a fixed vocabulary.
+clock is inert without a *real* multiplayer peer — `IsSynchronized` returns
+false and `ServerTimeUsec` falls back to local time — except that the
+scheduler and the named timers deliberately keep running in genuine
+single-player; see the next section. `TickRate` is a `const` (60): a project
+needing a different rate must pass one explicitly to `TickAt`, or fork the
+constant. The named timers `RoundTimer`/`MatchTimer` are conveniences, not a
+fixed vocabulary.
 
-**Offline scheduling/timer behaviour is worse than a no-op — read before porting to single-player.**
-`_Process` early-returns on `!HasRealPeer()`, and that gate sits above both
-`RunScheduledActions()` and `CheckTimers()`. This is left as-is by design
-(whether the scheduler should run on local time without a peer is a call
-for a consumer to make, not this module) but it has two consequences a
-porter needs to know about:
-- `ScheduleAfter`/`ScheduleAtServerTime` accept work unconditionally and
-  append it to an internal list that is **never drained offline** — an
-  unbounded list, not merely a no-op. Scheduling repeatedly in a
-  single-player session leaks memory for the life of the scene.
-- `StartTimer` (and therefore `StartRoundTimer`/`StartMatchTimer`) guards
-  on `!Multiplayer.IsServer()`, which reads `true` offline (see the
-  `OfflineMultiplayerPeer` note below), so it proceeds and calls
-  `Rpc(nameof(ApplyTimer), ...)`. Because `ApplyTimer` is `CallLocal = true`,
-  that invocation runs locally even with no real peer, `_timers[name]` is
-  set, and the `TimerStarted` event **does fire** offline. But
-  `CheckTimers()` — the only place that raises `TimerExpired` and removes
-  the entry — never runs offline, because it sits below the same
-  `!HasRealPeer()` gate. A single-player consumer that starts a timer gets
-  the start signal and then waits forever; the timer never expires and the
-  entry never leaves `_timers`.
+**Offline scheduling and timers: single-player works, a dropped peer goes inert.**
+The module distinguishes two states that look identical to
+`HasRealPeer()`, using a `_hasEverHadPeer` flag set the first time a real
+peer is seen:
+
+- **No peer, and none ever seen — genuine single-player.**
+  `RunScheduledActions()` and `CheckTimers()` run every frame. The smoothed
+  offset is zero, so `ServerTimeUsec` *is* the local monotonic clock, which
+  is the right timeline for a session with no one else in it.
+  `ScheduleAfter` callbacks fire, and a timer started with `StartTimer`
+  raises `TimerExpired` when its deadline passes. (`StartTimer` guards on
+  `!Multiplayer.IsServer()`, which reads `true` offline — see the
+  `OfflineMultiplayerPeer` note below — so it proceeds, and `ApplyTimer`'s
+  `CallLocal = true` runs it locally.)
+- **A peer existed and is gone — a real disconnect.** `_Process` returns
+  early and nothing drains. Firing callbacks and timers now would run them
+  against a smoothed offset nobody else shares, which is worse than not
+  firing them. `ScheduleAtServerTime` (and therefore `ScheduleAfter`)
+  **refuses and warns** in this state rather than appending to a list that
+  will never drain — an unbounded list, not a delayed callback. A consumer
+  that schedules across a brief reconnect gap loses those callbacks; the
+  warning is how you find out.
+
+Earlier revisions gated both drains on `HasRealPeer()` unconditionally, so a
+single-player consumer received `TimerStarted` and then waited forever, and
+`_scheduled` grew without bound. Both are covered by the demo's smoke gate.
 
 **Godot 4.6 auto-attaches an `OfflineMultiplayerPeer`.** Every `SceneTree`
 now starts with a non-null `Multiplayer.MultiplayerPeer` (an
