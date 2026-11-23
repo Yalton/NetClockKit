@@ -1,0 +1,11 @@
+{
+  "types": ["game-kit"],
+  "verify_command": "cd ../NetClockKit.demo && dotnet build && godot --headless --path . -- --smoke",
+  "git_authority": {
+    "commit": "owner",
+    "push_branch": "owner",
+    "push_main": "owner",
+    "merge": "pr",
+    "default_branch": "main"
+  }
+}
