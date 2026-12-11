@@ -14,25 +14,53 @@ helpers built on top of it. Dependency-free — only `using Godot`, and every
 
 ## Install
 
-The repository is private, so whoever installs it needs access to
-`repo.billbert.co`.
-
-As a submodule, if you want `git pull` to bring updates:
-
 ```bash
-git submodule add git@repo.billbert.co:yalt/NetClockKit.git addons/NetClockKit
+git submodule add git@repo.billbert.co:artifactory/NetClockKit.git addons/NetClockKit
 ```
 
-Or copy the folder into `res://addons/NetClockKit/`. There is no build step and no
-dependencies, so a plain copy works exactly as well and is easier to edit in
-place — which the porting caveats below assume you may want to.
+Submodule only: do not copy or edit the kit's files. If you already committed the
+folder inline, `git rm -r --cached addons/NetClockKit` first; `git submodule add`
+refuses a path that is already in the index.
 
-If you already committed the folder inline, `git rm -r --cached addons/NetClockKit`
-first; `git submodule add` refuses a path that is already in the index.
+## Wiring
+
+Register the autoload in `project.godot`:
+
+```ini
+[autoload]
+NetworkClock="*res://addons/NetClockKit/NetworkClock.cs"
+```
+
+Then read server time and run server-authoritative timers from any script:
+
+```csharp
+using Godot;
+using NetClockKit;
+
+public partial class Match : Node
+{
+    public override void _Ready()
+    {
+        var clock = NetworkClock.Instance;   // the autoload printed "[NetClockKit] live"
+        if (Multiplayer.IsServer()) clock.StartRoundTimer(90.0);
+        clock.ScheduleAfter(2.5, () => GD.Print("2.5 server-seconds later"));
+    }
+
+    public override void _Process(double delta)
+    {
+        var clock = NetworkClock.Instance;
+        if (clock.IsSynchronized)
+            GD.Print($"round ends in {clock.RoundSecondsRemaining:0.0}s");
+    }
+}
+```
+
+Running the game prints `[NetClockKit] live` once, when the autoload enters the
+tree.
 
 ## Setup
 
-1. Copy/clone this folder to `res://addons/NetClockKit/`.
+1. Install the submodule (see Install).
 2. Register the autoload **script-first** (it's a single `Node` with no
    scene) in `project.godot`:
    ```ini

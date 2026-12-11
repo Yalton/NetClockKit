@@ -86,7 +86,11 @@ public partial class NetworkClock : Node
 
     private sealed record ScheduledAction(long AtUsec, Action Callback);
 
-    public override void _Ready() => Instance = this;
+    public override void _Ready()
+    {
+        Instance = this;
+        GD.Print("[NetClockKit] live");
+    }
 
     public override void _ExitTree()
     {

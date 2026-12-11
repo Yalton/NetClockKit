@@ -1,0 +1,21 @@
+name: NetClockKit
+ecosystem: godot-csharp
+version: 0.1.0
+summary: "Synchronized server time for multiplayer: clock offset, ticks, deadlines and round timers."
+replaces:
+  - "a server-synchronized clock for multiplayer"
+  - "estimating client-server clock offset from round trips"
+  - "network ticks and deadlines that agree across peers"
+  - "server-authoritative round and countdown timers"
+install: "git submodule add git@repo.billbert.co:artifactory/NetClockKit.git addons/NetClockKit"
+setup:
+  - "project.godot [autoload]: NetworkClock=\"*res://addons/NetClockKit/NetworkClock.cs\""
+entry:
+  - "NetworkClock.Instance"
+  - "NetworkClock.DeadlineAfter"
+  - "NetworkClock.StartRoundTimer"
+  - "NetworkTimeMath"
+liveness: "[NetClockKit] live"
+docs: README.md
+example: README.md#wiring
+test: "godot --headless --path ../NetClockKit.demo -- --smoke"
